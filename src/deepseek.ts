@@ -59,6 +59,18 @@ export function charLength(value: string): number {
   return [...value].length
 }
 
+/** Count Unicode code points, stopping before the first character outside the budget. */
+function truncateText(text: string, limit: number) {
+  let chars = 0
+  let end = 0
+  for (const point of text) {
+    if (chars >= limit) return { text: text.slice(0, end), chars, truncated: true }
+    end += point.length
+    chars++
+  }
+  return { text, chars, truncated: false }
+}
+
 export function normalizeQuery(query: string): string {
   const trimmed = query.trim()
   if (!trimmed) throw new Error("DeepSeek search: `query` is empty.")
@@ -88,11 +100,19 @@ export function buildSearchBody(request: SearchRequest): Record<string, unknown>
   return body
 }
 
-export function buildFetchBody(request: { url: string }): Record<string, unknown> {
+export function buildFetchBody(request: { url: string }): { url: string } {
   const url = request.url.trim()
   if (!url) throw new Error("DeepSeek fetch: `url` is empty.")
-  if (!/^https?:\/\//i.test(url)) throw new Error("DeepSeek fetch: `url` must be an absolute http(s) URL.")
-  if (url.length > 8192) throw new Error("DeepSeek fetch: `url` is longer than 8192 characters.")
+  if (charLength(url) > 8192) throw new Error("DeepSeek fetch: `url` is longer than 8192 characters.")
+
+  // URL parsing alone would silently repair a missing authority such as https:///path.
+  const parsed = URL.parse(url)
+  if (!/^https?:\/\/[^/\\]/i.test(url) || /[\s\\]/.test(url) || !parsed?.hostname) {
+    throw new Error("DeepSeek fetch: `url` must be an absolute http(s) URL with a host.")
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("DeepSeek fetch: `url` must not contain a username or password.")
+  }
   return { url }
 }
 
@@ -121,30 +141,34 @@ export function unescapeMarkdown(text: string): string {
   return text.replace(/\\([!-/:-@[-`{-~])/g, "$1")
 }
 
-export function toResult(
-  hit: SearchHit,
-  options: { needContent?: boolean; maxContentChars?: number } = {},
-): SearchResult {
-  const maxContentChars = options.maxContentChars ?? 4000
-  const text = options.needContent ? hit.content || hit.summary : hit.summary || hit.snippet
+type SearchTextOptions = {
+  needContent?: boolean
+  maxContentChars?: number
+}
+
+function resultText(hit: SearchHit, { needContent, maxContentChars = 4000 }: SearchTextOptions): string {
+  const candidates = needContent ? [hit.content, hit.summary, hit.snippet] : [hit.summary, hit.snippet]
+  const text = candidates.find((candidate) => candidate?.trim())
+  return text ? truncateText(text, maxContentChars).text : ""
+}
+
+export function toResult(hit: SearchHit, options: SearchTextOptions = {}): SearchResult {
+  const text = resultText(hit, options)
   const published = hit.date ? Date.parse(hit.date) : Number.NaN
 
   return {
     url: hit.url,
     ...(hit.title ? { title: hit.title } : {}),
-    ...(text ? { content: text.slice(0, maxContentChars) } : {}),
+    ...(text ? { content: text } : {}),
     time: Number.isFinite(published) ? { published } : {},
   }
 }
 
-export function mapResults(
-  hits: readonly SearchHit[],
-  options: { needContent?: boolean; maxContentChars?: number } = {},
-): SearchResult[] {
+export function mapResults(hits: readonly SearchHit[], options: SearchTextOptions = {}): SearchResult[] {
   return hits.filter((hit) => Boolean(hit.url)).map((hit) => toResult(hit, options))
 }
 
-export function formatHits(hits: readonly SearchHit[]): string {
+export function formatHits(hits: readonly SearchHit[], options: SearchTextOptions = {}): string {
   return hits
     .map((hit, index) => {
       const meta = [
@@ -156,13 +180,13 @@ export function formatHits(hits: readonly SearchHit[]): string {
         .filter(Boolean)
         .join(" · ")
 
-      const body = hit.summary || hit.content || hit.snippet || ""
+      const body = resultText(hit, options)
 
       return [
         `${index + 1}. ${hit.title ?? "(no title)"}`,
         `   ${hit.url}`,
         meta ? `   ${meta}` : undefined,
-        body ? `   ${body.replace(/\s+/g, " ").slice(0, 1200)}` : undefined,
+        body ? `   ${body.replace(/\s+/g, " ")}` : undefined,
       ]
         .filter(Boolean)
         .join("\n")
@@ -178,6 +202,7 @@ async function requestJson(
   const base = (deps.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "")
   const fetchImpl = deps.fetchImpl ?? fetch
 
+  deps.signal?.throwIfAborted()
   const response = await fetchImpl(`${base}${path}`, {
     method: "POST",
     headers: {
@@ -190,7 +215,8 @@ async function requestJson(
 
   if (!response.ok) {
     const text = await response.text().catch(() => "")
-    throw httpError(response.status, text)
+    // A proxy can echo the Authorization header in its diagnostic response.
+    throw httpError(response.status, text.replaceAll(deps.apiKey, "[redacted]"))
   }
 
   return (await response.json()) as unknown
@@ -204,25 +230,48 @@ export async function searchHits(request: SearchRequest, deps: CallDeps): Promis
   return payload.results ?? []
 }
 
-/** Runs one Fetch request and returns page title plus Markdown content. */
+type FetchedPage = {
+  title?: string
+  content: string
+  truncated: boolean
+  chars: number
+}
+
+/** Runs one Fetch request and limits the unescaped body before adding any formatting. */
 export async function fetchPage(
   request: { url: string; maxChars?: number },
   deps: CallDeps,
-): Promise<{ title?: string; content: string; truncated: boolean; chars: number }> {
+): Promise<FetchedPage> {
   const payload = (await requestJson(FETCH_PATH, buildFetchBody(request), deps)) as {
     title?: string
     content?: string
   }
 
   const title = payload.title?.trim() || undefined
-  const content = unescapeMarkdown(payload.content ?? "")
   const limit = Math.min(Math.max(Math.round(request.maxChars ?? 30000), 500), 200000)
-  const truncated = content.length > limit
+  const body = truncateText(unescapeMarkdown(payload.content ?? ""), limit)
 
   return {
     ...(title ? { title } : {}),
-    content: content.slice(0, limit),
-    truncated,
-    chars: Math.min(content.length, limit),
+    content: body.text,
+    truncated: body.truncated,
+    chars: body.chars,
   }
+}
+
+function openingHeading(markdown: string): string | undefined {
+  const atx = /^#{1,6}[ \t]+([^\r\n]*)/.exec(markdown)
+  if (atx) return atx[1]!.trimEnd().replace(/[ \t]#+$/, "").trim()
+
+  // Markdown also permits a heading underlined by a row of '=' or '-'.
+  return /^([^\r\n]+)\r?\n(?:=+|-+)[ \t]*(?:\r?\n|$)/.exec(markdown)?.[1]?.trim()
+}
+
+export function formatPage(page: FetchedPage, url: string): string {
+  const start = page.content.trimStart()
+  if (!start) return `Fetched ${url} but the page produced no usable content.`
+
+  const title = page.title && page.title !== openingHeading(start) ? `# ${page.title}` : undefined
+  const notice = page.truncated ? `[truncated at ${page.chars} chars]` : undefined
+  return [title, page.content, notice].filter(Boolean).join("\n\n")
 }

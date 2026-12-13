@@ -1,10 +1,14 @@
 import { Plugin } from "@opencode/plugin"
+import type { ToolContext } from "@opencode/plugin/promise/tool"
 
 import {
+  buildFetchBody,
   clampCount,
   fetchPage,
   formatHits,
+  formatPage,
   mapResults,
+  normalizeQuery,
   searchHits,
   type CallDeps,
   type SearchHit,
@@ -22,11 +26,11 @@ import {
 export type Options = {
   /** Results per search, 1..50. Default 8. */
   count?: number
-  /** Ask DeepSeek for full page content instead of the model-facing summary. Default false. */
+  /** Prefer page content when available, falling back to summary and snippet. Default false. */
   needContent?: boolean
-  /** Truncate result text handed to the model. Default 4000 characters. */
+  /** Limit each search result's text to this many Unicode code points. Default 4000. */
   maxContentChars?: number
-  /** Truncate Markdown returned by `deepseek_fetch`. Default 30000 characters. */
+  /** Limit the unescaped Markdown body to this many Unicode code points. Default 30000. */
   maxFetchChars?: number
   /** Optional IP address that DeepSeek uses to localize results. */
   localization?: string
@@ -36,13 +40,9 @@ export type Options = {
   baseUrl?: string
 }
 
-type Contextish = {
-  options: Record<string, unknown>
+type CredentialContext = {
   integration: {
-    connection: {
-      active(integrationID: string): Promise<unknown>
-      resolve(connection: unknown): Promise<unknown>
-    }
+    connection: Pick<Plugin.Context["integration"]["connection"], "active" | "resolve">
   }
 }
 
@@ -59,21 +59,17 @@ export type FetchInput = {
   max_chars?: number
 }
 
-export async function resolveApiKey(ctx: Contextish, options: Options): Promise<string> {
-  if (typeof options.apiKey === "string" && options.apiKey.trim()) return options.apiKey.trim()
-
-  const fromEnv = process.env.DEEPSEEK_API_KEY
-  if (fromEnv) return fromEnv
+export async function resolveApiKey(ctx: CredentialContext, options: Options): Promise<string> {
+  const override = typeof options.apiKey === "string" ? options.apiKey.trim() : undefined
+  const configured = override || process.env.DEEPSEEK_API_KEY?.trim()
+  if (configured) return configured
 
   try {
     const connection = await ctx.integration.connection.active("deepseek")
     if (connection) {
-      const credential = (await ctx.integration.connection.resolve(connection)) as
-        | { type?: string; key?: string }
-        | undefined
-      if (credential?.type === "key" && typeof credential.key === "string" && credential.key) {
-        return credential.key
-      }
+      const credential = await ctx.integration.connection.resolve(connection)
+      const key = credential?.type === "key" && credential.key.trim()
+      if (key) return key
     }
   } catch {
     // fall through to the error below
@@ -90,12 +86,11 @@ export default Plugin.define({
     const options = ctx.options as Options
     const defaultCount = clampCount(options.count)
     const defaultNeedContent = options.needContent === true
-    const maxContentChars = options.maxContentChars ?? 4000
-    const maxFetchChars = options.maxFetchChars ?? 30000
+    const maxContentChars = options.maxContentChars
     const localization = options.localization?.trim() || undefined
 
     const deps = async (signal?: AbortSignal): Promise<CallDeps> => {
-      const apiKey = await resolveApiKey(ctx as unknown as Contextish, options)
+      const apiKey = await resolveApiKey(ctx, options)
       return {
         apiKey,
         ...(options.baseUrl ? { baseUrl: options.baseUrl } : {}),
@@ -105,6 +100,18 @@ export default Plugin.define({
 
     const pickLocalization = (value: unknown) =>
       typeof value === "string" && value.trim() ? value.trim() : localization
+
+    const authorize = async (context: ToolContext, action: "websearch" | "webfetch", resource: string) => {
+      context.signal.throwIfAborted()
+      await ctx.permission.assert({
+        sessionID: context.sessionID,
+        agent: context.agent,
+        source: { type: "tool", messageID: context.messageID, id: context.id },
+        action,
+        resources: [resource],
+      })
+      context.signal.throwIfAborted()
+    }
 
     await ctx.websearch.transform((editor) => {
       editor.add({
@@ -137,6 +144,8 @@ export default Plugin.define({
           "it improves intent understanding.",
           "Search is billed per request, so a larger `count` costs nothing extra but does cost context;",
           "prefer 5-10 results and `need_content` only when a summary is not enough.",
+          "If page content is unavailable, the tool uses the summary or snippet.",
+          "The plugin's maxContentChars limit applies separately to each result's text.",
         ].join(" "),
         input: {
           type: "object",
@@ -157,7 +166,7 @@ export default Plugin.define({
             },
             need_content: {
               type: "boolean",
-              description: "Return full page content instead of the 600-800 character summary.",
+              description: "Override needContent for this call. True requests page content, false uses a summary or snippet.",
             },
             localization: {
               type: "string",
@@ -170,6 +179,8 @@ export default Plugin.define({
         options: { codemode: true, permission: "websearch" },
         execute: async (raw, context) => {
           const input = raw as SearchInput
+          const query = normalizeQuery(input.query)
+          await authorize(context, "websearch", query)
           const count = clampCount(typeof input.count === "number" ? input.count : defaultCount)
           const needContent = typeof input.need_content === "boolean" ? input.need_content : defaultNeedContent
           const location = pickLocalization(input.localization)
@@ -182,7 +193,7 @@ export default Plugin.define({
 
           const hits: SearchHit[] = await searchHits(
             {
-              query: input.query,
+              query,
               count,
               needContent,
               ...(oriQuestion ? { oriQuestion } : {}),
@@ -191,12 +202,10 @@ export default Plugin.define({
             await deps(context.signal),
           )
 
-          if (hits.length === 0) {
-            return { content: "No results. Try a shorter query, fewer operators, or drop `site:`." }
-          }
-
           return {
-            content: formatHits(hits),
+            content: hits.length === 0
+              ? "No results. Try a shorter query, fewer operators, or drop `site:`."
+              : formatHits(hits, { needContent, maxContentChars }),
             metadata: { provider: "deepseek", count: hits.length, needContent },
           }
         },
@@ -207,12 +216,18 @@ export default Plugin.define({
         description:
           "Fetch one web page through DeepSeek's Fetch API and return it as Markdown. " +
           "Use it for a page found by search when the summary is not enough. " +
-          "Returns the page title and body, truncated at `max_chars`.",
+          "Returns the title and Markdown body. Only the body counts toward `max_chars`.",
         input: {
           type: "object",
           properties: {
-            url: { type: "string", description: "Absolute http(s) URL, at most 8192 characters." },
-            max_chars: { type: "integer", description: "Truncate the returned Markdown to this many characters." },
+            url: {
+              type: "string",
+              description: "Absolute HTTP(S) URL with a host and no username or password, at most 8192 characters.",
+            },
+            max_chars: {
+              type: "integer",
+              description: "Limit the unescaped body to 500-200000 Unicode code points. Overrides maxFetchChars.",
+            },
           },
           required: ["url"],
           additionalProperties: false,
@@ -220,26 +235,19 @@ export default Plugin.define({
         options: { codemode: true, permission: "webfetch" },
         execute: async (raw, context) => {
           const input = raw as FetchInput
-          const limit = Math.min(Math.max(Number(input.max_chars) || maxFetchChars, 500), 200000)
+          const { url } = buildFetchBody(input)
+          await authorize(context, "webfetch", url)
 
-          await context.progress?.({ status: "fetching", url: input.url })
+          await context.progress?.({ status: "fetching", url })
 
           const page = await fetchPage(
-            { url: input.url, maxChars: limit },
+            { url, maxChars: input.max_chars ?? options.maxFetchChars },
             await deps(context.signal),
           )
 
-          if (!page.content) {
-            return { content: `Fetched ${input.url} but the page produced no usable content.` }
-          }
-
-          const heading = page.title && !page.content.trimStart().startsWith("#") ? `# ${page.title}` : undefined
-
           return {
-            content: [heading, page.content, page.truncated ? `\n\n[truncated at ${limit} chars]` : undefined]
-              .filter(Boolean)
-              .join("\n\n"),
-            metadata: { url: input.url, title: page.title, chars: page.chars, truncated: page.truncated },
+            content: formatPage(page, url),
+            metadata: { url, title: page.title, chars: page.chars, truncated: page.truncated },
           }
         },
       })
