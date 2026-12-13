@@ -19,3 +19,17 @@ Conventional prefixes: `feat:`, `fix:`, `ci:`, `chore:`, `docs:`.
 ## Releases
 
 Tag-driven: `npm version <patch|minor|major>` then `git push origin main --follow-tags`; `.github/workflows/publish.yml` publishes to npm via trusted publishing (OIDC, no token). Read `RELEASING.md` (local, untracked) before changing the publish workflow, the workflow filename, or the release flow.
+
+## Agent skills
+
+### Issue tracker
+
+Track specs and issues locally in `.scratch/<feature-slug>/`. See [docs/agents/issue-tracker.md](docs/agents/issue-tracker.md).
+
+### Triage labels
+
+Use the five standard triage statuses in each issue's `Status:` line. See [docs/agents/triage-labels.md](docs/agents/triage-labels.md).
+
+### Domain docs
+
+This single-context plugin uses a root `GLOSSARY.md` and `docs/adr/`. See [docs/agents/domain.md](docs/agents/domain.md).
